@@ -363,6 +363,50 @@ else:
 ```
 :::
 
+### Attention Masks Can Change at a Fixed Shape
+
+A model may skip the padding mask when every token is valid. If you capture that branch, the graph has no mask input. A later batch can have exactly the same shape and still need a mask. Updating a mask buffer then has no effect on the captured computation.
+
+For comparison, this example captures two calls to [scaled dot product attention (SDPA)](https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html) in one graph. The zero query and keys give equal attention scores. The first value vector contains ones and the second contains threes. In a boolean SDPA mask, `True` includes a key.
+
+```python
+import torch
+from torch.nn.functional import scaled_dot_product_attention as sdpa
+
+q = torch.zeros(1, 1, 1, 8, device="cuda")
+k = torch.zeros(1, 1, 2, 8, device="cuda")
+v = torch.ones_like(k)
+v[..., 1, :].fill_(3)
+keep = torch.ones(1, 2, dtype=torch.bool, device="cuda")
+
+def both_paths():
+    return sdpa(q, k, v), sdpa(q, k, v, attn_mask=keep)
+
+stream = torch.cuda.Stream()
+stream.wait_stream(torch.cuda.current_stream())
+with torch.cuda.stream(stream):
+    for _ in range(3):
+        both_paths()
+torch.cuda.current_stream().wait_stream(stream)
+
+graph = torch.cuda.CUDAGraph()
+with torch.cuda.graph(graph, stream=stream):
+    unmasked, masked = both_paths()
+
+graph.replay()
+torch.testing.assert_close(unmasked, masked)
+
+keep[0, 1] = False  # Exclude the second key without changing any shapes.
+graph.replay()
+torch.testing.assert_close(masked, sdpa(q, k, v, attn_mask=keep))
+print(unmasked[0, 0, 0, 0].item(), masked[0, 0, 0, 0].item())  # 2.0 1.0
+```
+
+Both calls initially average the two values. After the update, only the call that reads `keep` excludes the second key.
+
+- **If results diverge when padding changes**, capture with a persistent mask and update it in place before each replay. To retain a mask-free path, capture separate graphs and select one using padding metadata on the CPU before replay. Include mask presence in the graph cache key.
+- **If the first replay differs on identical inputs**, disable dropout with `dropout_p=0.0` and compare `attn_mask`, `is_causal`, and `enable_gqa` at the SDPA call in eager mode and during capture. For noncausal attention, `None` and an all-`True` mask permit the same keys, but PyTorch may select different kernels. Match the settings, then compare outputs with tolerances appropriate for the dtype.
+
 ### Dynamic Input Tensors: Stale Memory Addresses
 
 **What it means**: You're creating new tensors between replays instead of updating existing tensors. The graph captured pointers to specific memory addresses and continues reading from those addresses during replay, even though your code has moved on to different memory locations.
